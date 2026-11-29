@@ -1,8 +1,5 @@
 import pytest
 import shutil
-
-from openai.lib.beta.agents import agent_text_format
-
 from coding_agent.coding_agent import CodingAgent
 from shared.context_manager import ContextManager
 from shared.conversation_manager import ConversationManager
