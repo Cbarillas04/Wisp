@@ -390,3 +390,365 @@ def test_delete_conversation(tmp_path):
         assert research.conversation_id is None
         with pytest.raises(ValueError, match="No conversation with that ID"):
             research.load_conversation(last_id)
+
+# Test 13: If text doesn't need truncation return text as is
+def test_truncate_text_under_budget_returns_original(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      mock_ai.return_value.count_tokens.return_value = 10
+      text = "Short text"
+      result = research.truncate_text(text, 100)
+
+      assert result == text
+      mock_ai.return_value.count_tokens.assert_called_once_with(text)
+
+# Test 14: When over budget, truncate the text
+def test_truncate_text_over_budget_truncates(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      mock_ai.return_value.count_tokens.side_effect = [100, 50, 30]
+
+      text = "This is a longer text that should be truncated to fit within the token budget"
+      result = research.truncate_text(text, 40)
+
+      assert isinstance(result, str)
+      assert len(result) < len(text)
+      assert result.endswith("...")
+      # Assert count_tokens was called multiple times
+      assert mock_ai.return_value.count_tokens.call_count >= 2
+
+# Test 15: Verify handling of long text with no spaces
+def test_truncate_text_no_spaces_fallback(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      # URL-like string with no spaces
+      mock_ai.return_value.count_tokens.side_effect = [80, 45, 35, 25]
+      text = "https://example.com/long/url/path/with/no/spaces/at/all"
+
+      result = research.truncate_text(text, 30)
+
+      assert isinstance(result, str)
+      assert result.endswith("...")
+      mock_ai.return_value.count_tokens.assert_called()
+
+# Test 16: Can handle budget much smaller than original text
+def test_truncate_text_tiny_budget(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      mock_ai.return_value.count_tokens.side_effect = [50, 10, 5]
+      text = "Some text"
+
+      result = research.truncate_text(text, 5)
+
+      assert isinstance(result, str)
+      mock_ai.return_value.count_tokens.assert_called()
+
+# Test 17: Returns empty string if given no cotent
+def test_truncate_text_empty_string(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      mock_ai.return_value.count_tokens.return_value = 0
+      result = research.truncate_text("", 100)
+      assert result == ""
+
+# Test 18: Doesn't truncate on exact token limit
+def test_truncate_text_exact(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      mock_ai.return_value.count_tokens.return_value = 50
+      text = "Exactly fifty tokens worth of text content here"
+      result = research.truncate_text(text, 50)
+
+      assert result == text
+
+# Test 19: Accept multi sources and successfully rank each
+def test_fit_sources_multiple_fit_within_budget(tmp_path):
+  with patch('research_agent.research_agent.AIClient') as mock_ai, \
+          patch('research_agent.research_agent.WebSearch'):
+      context_manager = ContextManager()
+      conversation_manager = ConversationManager(tmp_path / "test.db")
+      research = ResearchAgent(context_manager, conversation_manager)
+
+      call_count = 0
+      def count_tokens_side_effect(text):
+          nonlocal call_count
+          call_count += 1
+          # return header only
+          if "Source ID:" in text and "Content:" in text and text.strip().endswith("Content:"):
+              return 20
+          # return formated source
+          if "Source ID:" in text and "Content:" in text:
+              return 75
+          # Only content is returned
+          return 50
+
+      mock_ai.return_value.count_tokens.side_effect = count_tokens_side_effect
+
+      search_results = [
+          {"title": "Source 1", "url": "https://a.com", "content": "Content 1", "score": 0.9},
+          {"title": "Source 2", "url": "https://b.com", "content": "Content 2", "score": 0.8},
+          {"title": "Source 3", "url": "https://c.com", "content": "Content 3", "score": 0.7},
+      ]
+
+      sources = research.fit_sources(search_results)
+
+      assert len(sources) == 3
+      assert sources[0]["id"] == 1
+      assert sources[1]["id"] == 2
+      assert sources[2]["id"] == 3
+      assert all(s["content"] for s in sources)
+
+# Test 20: Only two highest ranked sources will fit
+def test_fit_sources_budget_exceeded_keeps_top_ranked(tmp_path):
+    with patch('research_agent.research_agent.AIClient') as mock_ai, \
+            patch('research_agent.research_agent.WebSearch'):
+
+        context_manager = ContextManager()
+        conversation_manager = ConversationManager(tmp_path / "test.db")
+        research = ResearchAgent(context_manager, conversation_manager)
+
+        research.search_context_budget = 2000
+        research.max_source_tokens = 1000
+
+        def count_tokens_side_effect(text):
+            # Header
+            if "Source ID:" in text and text.strip().endswith("Content:"):
+                return 50
+            # Formatted source
+            if "Source ID:" in text:
+                return 1000
+            # Content
+            return 900
+
+        mock_ai.return_value.count_tokens.side_effect = count_tokens_side_effect
+
+        search_results = [
+            {
+                "title": f"Source {i}",
+                "url": f"https://{i}.com",
+                "content": "x" * 2000,
+                "score": 1.0 - i * 0.1
+            }
+            for i in range(5)
+        ]
+
+        sources = research.fit_sources(search_results)
+
+        assert len(sources) == 2
+        assert sources[0]["title"] == "Source 0"
+        assert sources[1]["title"] == "Source 1"
+        assert sources[0]["id"] == 1
+        assert sources[1]["id"] == 2
+
+# Test 21: verifies empty content filtering
+def test_fit_sources_empty_content(tmp_path):
+    with patch('research_agent.research_agent.AIClient') as mock_ai, \
+            patch('research_agent.research_agent.WebSearch'):
+
+        context_manager = ContextManager()
+        conversation_manager = ConversationManager(tmp_path / "test.db")
+        research = ResearchAgent(context_manager, conversation_manager)
+
+        def count_tokens_side_effect(text):
+            if "Source ID:" in text and text.strip().endswith("Content:"):
+                return 20
+            if "Source ID:" in text:
+                return 75
+            return 10
+
+        mock_ai.return_value.count_tokens.side_effect = count_tokens_side_effect
+
+        search_results = [
+            {
+                "title": "Empty",
+                "url": "https://a.com",
+                "content": "",
+                "score": 0.9
+            },
+            {
+                "title": "Whitespace",
+                "url": "https://b.com",
+                "content": "   \n\t  ",
+                "score": 0.8
+            },
+            {
+                "title": "Valid",
+                "url": "https://c.com",
+                "content": "Real content",
+                "score": 0.7
+            },
+        ]
+
+        sources = research.fit_sources(search_results)
+
+        assert len(sources) == 1
+        assert sources[0]["title"] == "Valid"
+        assert sources[0]["id"] == 1
+
+# Test 22: Stops at minimum threshold
+def test_fit_sources_below_min_tokens_stops(tmp_path):
+    with patch('research_agent.research_agent.AIClient') as mock_ai, \
+            patch('research_agent.research_agent.WebSearch'):
+
+        context_manager = ContextManager()
+        conversation_manager = ConversationManager(tmp_path / "test.db")
+        research = ResearchAgent(context_manager, conversation_manager)
+
+        research.search_context_budget = 1100
+        research.max_source_tokens = 1000
+
+        def count_tokens_side_effect(text):
+            # Header
+            if "Source ID:" in text and text.strip().endswith("Content:"):
+                return 50
+            # Formatted source
+            if "Source ID:" in text:
+                return 1000
+            # Content
+            return 500
+
+        mock_ai.return_value.count_tokens.side_effect = count_tokens_side_effect
+        search_results = [
+            {
+                "title": "Source 1",
+                "url": "https://a.com",
+                "content": "Content",
+                "score": 0.9
+            },
+            {
+                "title": "Source 2",
+                "url": "https://b.com",
+                "content": "Content",
+                "score": 0.8
+            },
+        ]
+        sources = research.fit_sources(search_results)
+
+        assert len(sources) == 1
+        assert sources[0]["title"] == "Source 1"
+
+# Test 23: Verifies the ranking
+def test_fit_sources_ranking_score(tmp_path):
+    with patch('research_agent.research_agent.AIClient') as mock_ai, \
+            patch('research_agent.research_agent.WebSearch'):
+
+        context_manager = ContextManager()
+        conversation_manager = ConversationManager(tmp_path / "test.db")
+        research = ResearchAgent(context_manager, conversation_manager)
+
+        def count_tokens_side_effect(text):
+            if "Source ID:" in text and text.strip().endswith("Content:"):
+                return 20
+            if "Source ID:" in text:
+                return 75
+            return 10
+
+        mock_ai.return_value.count_tokens.side_effect = count_tokens_side_effect
+        search_results = [
+            {
+                "title": "Low",
+                "url": "https://a.com",
+                "content": "Content",
+                "score": 0.3
+            },
+            {
+                "title": "High",
+                "url": "https://b.com",
+                "content": "Content",
+                "score": 0.9
+            },
+            {
+                "title": "Mid",
+                "url": "https://c.com",
+                "content": "Content",
+                "score": 0.6
+            },
+        ]
+
+        sources = research.fit_sources(search_results)
+
+        assert len(sources) == 3
+        assert sources[0]["title"] == "High"
+        assert sources[1]["title"] == "Mid"
+        assert sources[2]["title"] == "Low"
+        assert sources[0]["id"] == 1
+        assert sources[1]["id"] == 2
+        assert sources[2]["id"] == 3
+
+# Test 24: Tracks and verifies the budget accounting
+def test_fit_sources_token_accounting_honest(tmp_path):
+    with patch('research_agent.research_agent.AIClient') as mock_ai, \
+            patch('research_agent.research_agent.WebSearch'):
+
+        context_manager = ContextManager()
+        conversation_manager = ConversationManager(tmp_path / "test.db")
+        research = ResearchAgent(context_manager, conversation_manager)
+
+        # Track actual formatted source token counts
+        formatted_tokens = []
+
+        def count_tokens_side_effect(text):
+            # Header
+            if "Source ID:" in text and text.strip().endswith("Content:"):
+                return 20
+            # Complete formatted source
+            if "Source ID:" in text:
+                formatted_tokens.append(100)
+                return 100
+            # Content
+            return 80
+
+        mock_ai.return_value.count_tokens.side_effect = count_tokens_side_effect
+        research.search_context_budget = 250
+
+        search_results = [
+            {
+                "title": f"Source {i}",
+                "url": f"https://{i}.com",
+                "content": "Content",
+                "score": 0.9
+            }
+            for i in range(3)
+        ]
+        sources = research.fit_sources(search_results)
+        # Total formatted source tokens must stay within budget
+        total_spent = sum(formatted_tokens)
+
+        assert total_spent <= research.search_context_budget
+        assert len(sources) == 2
+
+# Test 25: Empty input returns to empty source list
+def test_fit_sources_empty_results_returns_empty(tmp_path):
+    with patch('research_agent.research_agent.AIClient'), \
+            patch('research_agent.research_agent.WebSearch'):
+
+        context_manager = ContextManager()
+        conversation_manager = ConversationManager(tmp_path / "test.db")
+        research = ResearchAgent(context_manager, conversation_manager)
+
+        sources = research.fit_sources([])
+        assert sources == []

@@ -10,6 +10,11 @@ class ResearchAgent:
         self.contexts = context_manager
         self.conversations = conversation_manager
         self.conversation_id = None
+        self.search_context_budget = 3500
+        self.max_source_tokens = 700
+        self.source_overhead = 50
+        self.min_source_tokens = 100
+
         # Assign agent behavior
         self.system_prompt = """
         You are a researcher's aid
@@ -45,17 +50,100 @@ class ResearchAgent:
 
         return {"is_valid": not invalid_ids, "invalid_ids": invalid_ids}
 
-    # Format the sources
-    def format_sources(self):
+    # Truncate the text down to roughly the max for a site
+    def truncate_text(self, text, max_tokens, max_iterations = 5):
+        tokens = self.ai.count_tokens(text)
+        if tokens <= max_tokens:
+            return text
+
+        # Guess of text needed to be truncated
+        ratio = len(text) / tokens
+        cut = int(max_tokens * ratio * 0.9)
+
+        for _ in range(max_iterations):
+            cut = max(1, min(cut, len(text) - 1))
+            candidate = text[:cut].rstrip() + "..."
+            candidate_tokens = self.ai.count_tokens(candidate)
+
+            if candidate_tokens <= max_tokens:
+                return candidate
+
+            # If too large cut it
+            new_cut = int(cut * max_tokens / candidate_tokens * 0.95)
+            # Check if the new cut decreases size compared to original cut
+            cut = min(cut - 1, new_cut)
+
+        # Guaranteed backup that will continue until it fits
+        cut = min(cut, len(text) - 1)
+        while cut > 0:
+            candidate = text[:cut].rstrip() + "..."
+            candidate_tokens = self.ai.count_tokens(candidate)
+
+            if candidate_tokens <= max_tokens:
+                return candidate, candidate_tokens
+
+            cut = cut // 2
+
+        candidate = "..."
+        candidate_tokens = self.ai.count_tokens(candidate)
+
+        if candidate_tokens <= max_tokens:
+            return candidate, candidate_tokens
+
+        return ""
+
+    # Keep best sources that fit within budget
+    def fit_sources(self, search_results):
         sources = []
-        for site in self.search_sources:
-            sources.append(
-                f"Source ID: [{site['id']}]\n"
-                f"Title: {site['title']}\n"
-                f"URL: {site['url']}\n"
-                f"Content: {site['content']}"
-            )
-        return "\n\n".join(sources)
+        ranking = sorted(search_results, key=lambda s: s.get("score", 0), reverse=True)
+        token_budget = self.search_context_budget
+        for site in ranking:
+            # Skip sources with missing content
+            text = site.get("content") or ""
+            if not text.strip():
+                continue
+
+            source_data = {
+                "id": len(sources) + 1,
+                "title": site["title"],
+                "url": site["url"],
+                "content": ""
+            }
+
+            # Get tokens used by Header formatting
+            header_tokens = self.ai.count_tokens(self.format_source(source_data) + "\n\n")
+            allowed = min(self.max_source_tokens, token_budget) - header_tokens
+            if allowed < self.min_source_tokens:
+                break
+
+            content = self.truncate_text(text, allowed)
+            source_data["content"] = content
+
+            # Cost = header + content
+            actual_cost = self.ai.count_tokens(self.format_source(source_data) + "\n\n")
+            if actual_cost > token_budget:
+                break
+
+            sources.append(source_data)
+            token_budget -= actual_cost
+            if token_budget <= 0:
+                break
+
+        return sources
+
+    # Format a source
+    @staticmethod
+    def format_source(source):
+        return (
+            f"Source ID: [{source['id']}]\n"
+            f"Title: {source['title']}\n"
+            f"URL: {source['url']}\n"
+            f"Content: {source['content']}"
+        )
+
+    # Format the numbered sources for this turn's prompt
+    def format_all_sources(self):
+        return "\n\n".join(self.format_source(s) for s in self.search_sources)
 
     # Compact and structure the searched sources
     def sources_footer(self):
@@ -105,21 +193,14 @@ class ResearchAgent:
         )
 
         # Store each source with numbered ids
-        self.search_sources = []
-        for i, source in enumerate(search_results, start = 1):
-            self.search_sources.append({
-                "id": i,
-                "title": source['title'],
-                "url": source['url'],
-                "content": source['content']
-            })
+        self.search_sources = self.fit_sources(search_results)
 
         # Retrieve message history; add this turn's question + sources
         msg_history = self.conversations.get_messages(self.conversation_id)
         conversation_messages = [{"role": message[2], "content": message[3]} for message in msg_history]
         conversation_messages.append({
             "role": "user",
-            "content": f"Question: {question}\n\nWeb search results:\n{self.format_sources()}"
+            "content": f"Question: {question}\n\nWeb search results:\n{self.format_all_sources()}"
         })
 
         # Select messages within our budget
