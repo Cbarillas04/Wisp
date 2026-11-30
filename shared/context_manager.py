@@ -1,7 +1,7 @@
 class ContextManager:
     def __init__(
             self,
-            context_window = 16384,
+            context_window = 32768,
             max_response_tokens = 2500,
             context_safety_margin = 884,
             message_overhead = 5,

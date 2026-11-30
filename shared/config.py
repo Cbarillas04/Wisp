@@ -9,8 +9,8 @@ load_dotenv()
 class ModelConfig:
     base_url: str = "http://127.0.0.1:8080/v1"
     api_key: str = "local"
-    model: str = "qwen2.5-coder-7b"
-    context_window: int = 16384
+    model: str = "Qwen3.5-9B"
+    context_window: int = 32768
     max_response_tokens: int = 2500
     context_safety_margin: int = 884
     message_overhead: int = 5
