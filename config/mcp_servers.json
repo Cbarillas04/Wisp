@@ -1,3 +1,9 @@
 {
-  "servers": []
+    "servers": [
+        {
+            "server_id": "filesystem",
+            "name": "Filesystem Server",
+            "command": "python"
+        }
+    ]
 }
