@@ -88,15 +88,3 @@ def load_mcp_config():
 
             server_configuration.append(MCPServerConfig(**server_data))
         return server_configuration
-
-
-# Testing
-if __name__ == "__main__":
-    server = MCPServerConfig(
-        server_id = "filesystem",
-        name = "Filesystem Server",
-        command = "python"
-    )
-
-    config = load_mcp_config()
-    print(config)
