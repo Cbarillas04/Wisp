@@ -8,6 +8,7 @@ class MCPManager:
         self.active_connections = {}
         self.server_health = {}
         self.server_configuration = server_configs
+        self.lock = asyncio.Lock()
 
     # Check for nonactive server
     def _server_not_active(self, server_id):
@@ -29,9 +30,7 @@ class MCPManager:
 
     # tools, resources, or prompts from one server
     async def _list_one(self, server_id, list_name, attr):
-        if self._server_not_active(server_id):
-            return []
-        session = self._get_session(server_id)
+        session = await self._ensure_connected(server_id)
         listing = await getattr(session, list_name)()
         return getattr(listing, attr)
 
@@ -40,6 +39,8 @@ class MCPManager:
         results = {}
         # Loop over a copy so a disconnect can't affect the dictionary
         for server_id in list(self.active_connections):
+            if self.server_health.get(server_id) in ("unhealthy", "recovering", "unavailable"):
+                continue
             session = self._get_session(server_id)
             listing = await getattr(session, list_name)()
             results[server_id] = getattr(listing, attr)
@@ -47,13 +48,15 @@ class MCPManager:
 
     # Connects lazy servers on first use
     async def _ensure_connected(self, server_id):
+        health = self.server_health.get(server_id)
+        if health in ("unhealthy", "recovering", "unavailable"):
+            raise RuntimeError(f"Server {server_id} is {health}")
+
         if self._server_not_active(server_id):
             config = self._find_config(server_id)
             if config is None or not config.enabled:
                 raise ValueError(f"No active connection for {server_id}")
             await self.connect_server(config)
-        if self.server_health[server_id] in ("unhealthy", "recovering"):
-            raise RuntimeError(f"Server {server_id} is unhealthy or recovering")
         return self._get_session(server_id)
 
     # Connect to server and save session
@@ -69,21 +72,23 @@ class MCPManager:
 
         stack = AsyncExitStack()
         try:
-            read, write = await stack.enter_async_context(stdio_client(stdio_server))
-            session = await stack.enter_async_context(ClientSession(read, write))
-            await session.initialize()
-            self.active_connections[server_config.server_id] = session, stack
-            self.server_health[server_config.server_id] = "healthy"
-            return True
+            async with self.lock:
+                read, write = await stack.enter_async_context(stdio_client(stdio_server))
+                session = await stack.enter_async_context(ClientSession(read, write))
+                await session.initialize()
+                self.active_connections[server_config.server_id] = session, stack
+                self.server_health[server_config.server_id] = "healthy"
+                return True
         except Exception:
             await stack.aclose()
             raise
 
     # Close a server connection
     async def disconnect_server(self, server_id):
-        if server_id in self.active_connections:
-            session, stack = self.active_connections.pop(server_id)
-            await stack.aclose()
+        async with self.lock:
+            if server_id in self.active_connections:
+                _, stack = self.active_connections.pop(server_id)
+                await stack.aclose()
 
     # Find servers that are enabled and eager
     async def initialize(self):
@@ -128,7 +133,12 @@ class MCPManager:
             if config is None:
                 raise ValueError(f"Config not found for {server_id}")
             self.server_health[server_id] = "recovering"
-            await self.disconnect_server(server_id)
+            try:
+                await self.disconnect_server(server_id)
+            except Exception as e:
+                self.server_health[server_id] = "unavailable"
+                raise RuntimeError(f"Unable to disconnect {server_id}") from e
+
 
             # Attempt recovery
             attempt = 1
@@ -158,16 +168,34 @@ class MCPManager:
             return await asyncio.wait_for(
                 session.call_tool(tool_name, arguments = args), timeout
             )
-        except asyncio.TimeoutError as err:
+        except asyncio.TimeoutError:
             self.server_health[server_id] = "unhealthy"
-            raise err
+            raise
 
     # Read a server resource
-    async def read_resource(self, server_id, uri):
+    async def read_resource(self, server_id, uri, timeout = None):
         session = await self._ensure_connected(server_id)
-        return await session.read_resource(uri)
+        if timeout is None:
+            config = self._find_config(server_id)
+            timeout = config.operation_timeout_seconds
+        try:
+            return await asyncio.wait_for(
+                session.read_resource(uri), timeout
+            )
+        except asyncio.TimeoutError:
+            self.server_health[server_id] = "unhealthy"
+            raise
 
     # Get a server prompt
-    async def get_prompt(self, server_id, prompt_name, args = None):
+    async def get_prompt(self, server_id, prompt_name, args = None, timeout = None):
         session = await self._ensure_connected(server_id)
-        return await session.get_prompt(prompt_name, arguments = args)
+        if timeout is None:
+            config = self._find_config(server_id)
+            timeout = config.operation_timeout_seconds
+        try:
+            return await asyncio.wait_for(
+                session.get_prompt(prompt_name, arguments = args), timeout
+            )
+        except asyncio.TimeoutError:
+            self.server_health[server_id] = "unhealthy"
+            raise
