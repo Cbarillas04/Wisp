@@ -73,6 +73,8 @@ class MCPManager:
         stack = AsyncExitStack()
         try:
             async with self.lock:
+                if server_config.server_id in self.active_connections:
+                    return True
                 read, write = await stack.enter_async_context(stdio_client(stdio_server))
                 session = await stack.enter_async_context(ClientSession(read, write))
                 await session.initialize()

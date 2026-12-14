@@ -728,3 +728,53 @@ async def test_recover_server_not_unhealthy():
         await manager.recover_server("1")
     manager.connect_server.assert_not_awaited()
 
+# Test 28: Assure that manager lock and double check are working
+# to prevent duplicate MCP connections
+@pytest.mark.asyncio
+async def test_concurrency():
+    configs = [
+        MCPServerConfig(
+            server_id="server 1",
+            name="server 1",
+            command="python",
+            enabled=True,
+            startup_mode="on_demand"
+        ),
+        MCPServerConfig(
+            server_id="server 2",
+            name="server 2",
+            command="python",
+            enabled=True,
+            startup_mode="on_demand"
+        )
+    ]
+    manager = MCPManager(configs)
+    initialization_started = asyncio.Event()
+    allow_initialization = asyncio.Event()
+
+    with patch("shared.mcp.manager.stdio_client") as mock_stdio, \
+            patch("shared.mcp.manager.ClientSession") as mock_client:
+        mock_session = AsyncMock()
+
+        mock_stdio.return_value.__aenter__.return_value = (object(), object())
+        mock_client.return_value.__aenter__.return_value = mock_session
+        async def mock_initialize():
+            initialization_started.set()
+            await allow_initialization.wait()
+
+        mock_session.initialize.side_effect = mock_initialize
+
+        first = asyncio.create_task(manager.connect_server(configs[0]))
+
+        await initialization_started.wait()
+
+        second = asyncio.create_task(manager.connect_server(configs[0]))
+
+        await asyncio.sleep(0)
+
+        allow_initialization.set()
+
+        await asyncio.gather(first, second)
+
+        assert mock_client.call_count == 1
+        assert mock_stdio.call_count == 1
