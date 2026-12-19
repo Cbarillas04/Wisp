@@ -95,11 +95,17 @@ class MCPManager:
     # Find servers that are enabled and eager
     async def initialize(self):
         for s in self.server_configuration:
-            try:
-                if s.enabled and s.startup_mode == "eager":
-                    await self.connect_server(s)
-            except Exception as e:
-                print(f"{e}; {s.server_id}")
+            if s.enabled and s.startup_mode == "eager":
+                attempt = 1
+                while attempt <= 3:
+                    try:
+                        await self.connect_server(s)
+                        break
+                    except Exception as e:
+                        attempt += 1
+                        print(f"{e}; {s.server_id}")
+                        if attempt <= 3:
+                            await asyncio.sleep(2)
 
     # Find tools connected to a server
     async def get_server_tools(self, server_id):

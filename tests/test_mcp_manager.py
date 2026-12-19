@@ -67,7 +67,7 @@ async def test_initialize_continues():
     manager.connect_server = active_connection_helper
     await manager.initialize()
 
-    assert count == 2
+    assert count == 4
     assert len(manager.active_connections) == 1
     assert "2" in manager.active_connections
     assert "1" not in manager.active_connections
@@ -778,3 +778,55 @@ async def test_concurrency():
 
         assert mock_client.call_count == 1
         assert mock_stdio.call_count == 1
+
+# Test 29: Startup retry; test should succeed on 2nd attempt
+@pytest.mark.asyncio
+async def test_initialize_retry_success():
+    config = MCPServerConfig(
+        server_id="server 1",
+        name="server 1",
+        command="python",
+        enabled=True,
+        startup_mode="eager"
+    )
+    manager = MCPManager([config])
+
+    with patch.object(manager, "connect_server") as mock_connect:
+        mock_connect.side_effect = [
+            RuntimeError("Connection failed"),
+            True
+        ]
+
+        with patch("shared.mcp.manager.asyncio.sleep", new_callable = AsyncMock) as mock_sleep:
+            await manager.initialize()
+
+    assert mock_connect.call_count == 2
+    assert mock_sleep.await_count == 1
+    mock_sleep.assert_awaited_once_with(2)
+
+# Test 30: All startup retires fail
+@pytest.mark.asyncio
+async def test_initialize_all_retries_fail():
+    config = MCPServerConfig(
+        server_id="server 1",
+        name="Server 1",
+        command="python",
+        enabled=True,
+        startup_mode="eager"
+    )
+
+    manager = MCPManager([config])
+
+    with patch.object(manager, "connect_server") as mock_connect:
+        mock_connect.side_effect = RuntimeError("Connection failed")
+
+        with patch(
+            "shared.mcp.manager.asyncio.sleep",
+            new_callable=AsyncMock
+        ) as mock_sleep:
+            await manager.initialize()
+
+    assert mock_connect.call_count == 3
+    assert mock_sleep.await_count == 2
+    mock_sleep.assert_any_await(2)
+    assert "server 1" not in manager.active_connections
