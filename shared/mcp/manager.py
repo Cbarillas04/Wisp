@@ -2,6 +2,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from shared.mcp.monitored_dispatcher import MonitoredDispatcher
 
 class MCPManager:
     def __init__(self, server_configs):
@@ -9,6 +10,11 @@ class MCPManager:
         self.server_health = {}
         self.server_configuration = server_configs
         self.lock = asyncio.Lock()
+
+    async def _handle_dispatcher_exit(self, server_id):
+        async with self.lock:
+            if server_id in self.active_connections:
+                self.server_health[server_id] = "unhealthy"
 
     # Check for nonactive server
     def _server_not_active(self, server_id):
@@ -76,7 +82,8 @@ class MCPManager:
                 if server_config.server_id in self.active_connections:
                     return True
                 read, write = await stack.enter_async_context(stdio_client(stdio_server))
-                session = await stack.enter_async_context(ClientSession(read, write))
+                dispatcher = MonitoredDispatcher(read, write, on_exit = lambda: self._handle_dispatcher_exit(server_config.server_id))
+                session = await stack.enter_async_context(ClientSession(server_config))
                 await session.initialize()
                 self.active_connections[server_config.server_id] = session, stack
                 self.server_health[server_config.server_id] = "healthy"

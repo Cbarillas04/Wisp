@@ -830,3 +830,43 @@ async def test_initialize_all_retries_fail():
     assert mock_sleep.await_count == 2
     mock_sleep.assert_any_await(2)
     assert "server 1" not in manager.active_connections
+
+# Test 31: Dispatched exits while server is active, health changes to unhealthy
+@pytest.mark.asyncio
+async def test_dispatcher_exit_marks_server_unhealth():
+    config = MCPServerConfig(
+        server_id="server 1",
+        name="Server 1",
+        command="python",
+        enabled=True,
+        startup_mode="eager"
+    )
+
+    manager = MCPManager([config])
+    manager.active_connections["server 1"] = (AsyncMock(), AsyncMock())
+    manager.server_health["server 1"] = "healthy"
+
+    await manager._handle_dispatcher_exit("server 1")
+
+    assert manager.server_health["server 1"] == "unhealthy"
+
+# Test 32: Health status doesn't change if server becomes inactive first
+@pytest.mark.asyncio
+async def test_dispatcher_exit_marks_server_unhealth():
+    config = MCPServerConfig(
+        server_id="server 1",
+        name="Server 1",
+        command="python",
+        enabled=False,
+        startup_mode="on_demand"
+    )
+    manager = MCPManager([config])
+    manager.active_connections["server 1"] = (AsyncMock(), AsyncMock())
+    manager.server_health["server 1"] = "healthy"
+
+    manager.active_connections.pop("server 1")
+    await manager._handle_dispatcher_exit("server 1")
+
+    assert manager.server_health["server 1"] == "healthy"
+
+# Test 33:
